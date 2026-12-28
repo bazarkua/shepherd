@@ -62,7 +62,11 @@ from shepherd_utils.arax_progress import is_done, read_progress
 from shepherd_utils.config import settings
 from shepherd_utils.process_pool import ProcessPoolManager
 from shepherd_utils.db import get_logs, get_message, get_query_state
-from shepherd_utils.trapi import TRAPIRequestError, finalize_response, validate_query
+from shepherd_utils.trapi import (
+    TRAPIRequestError,
+    finalize_response,
+    validate_query,
+)
 
 ARAX = FastAPI(title="Shepherd ARAX")
 
@@ -94,8 +98,34 @@ def _heartbeat_line() -> str:
     )
 
 
-def _error_line(description: str, status: str = "ERROR") -> str:
-    return json.dumps({"status": status, "description": description}) + "\n"
+# ARAX's UI (postQuery_ARAX in rtx.js) reads an answer of /query in pieces, cut
+# at every "}" that ends a line. The piece with `logs` is the answer, and a piece
+# with `detail` is an error. If it gets neither, it shows only a SyntaxError. The
+# two functions below end a query without its response in a form the UI can show.
+
+
+# The last line of a stream: a TRAPI Response that says why there is no answer.
+def _error_line(query: dict, description: str, status: str = "ERROR") -> str:
+    log_entry = {
+        "timestamp": datetime.now().astimezone().isoformat(),
+        "level": "ERROR",
+        "code": status,
+        "message": description,
+    }
+    response = {"status": status, "description": description}
+    return json.dumps(finalize_response(response, query, [log_entry])) + "\n"
+
+
+# The answer to a query that was refused, or that failed before its stream began.
+def _error_response(
+    status_code: int, description: str, status: str = "ERROR"
+) -> Response:
+    body = {"status": status, "description": description, "detail": description}
+    return Response(
+        content=json.dumps(body) + "\n",
+        status_code=status_code,
+        media_type="application/json",
+    )
 
 
 def is_arax_envelope(response: dict) -> bool:
@@ -168,8 +198,9 @@ async def arax_final_response(
     """
     response_id = query_state[7]
     status = query_state[10]
-    response = await get_message(response_id, logger)
-    if response is None:
+    try:
+        response = await get_message(response_id, logger)
+    except KeyError:
         return None, QUERY_ERROR_CODE
     finalize_response(response, query, await get_logs(response_id, logger))
     if is_arax_envelope(response):
@@ -190,10 +221,7 @@ async def arax_sync_query(query: dict, request: Optional[Request] = None) -> Res
     try:
         query_id, _, logger = await run_query(ARATargetEnum.ARAX, query)
     except QueryIntakeError as e:
-        return ORJSONResponse(
-            content={"status": "ERROR", "description": str(e)},
-            status_code=QUERY_UNAVAILABLE_CODE,
-        )
+        return _error_response(QUERY_UNAVAILABLE_CODE, str(e))
     timeout = query_timeout(query)
     logger.info(f"Query running with {timeout} second timeout.")
     try:
@@ -202,16 +230,10 @@ async def arax_sync_query(query: dict, request: Optional[Request] = None) -> Res
         return Response(status_code=CLIENT_CLOSED_REQUEST_CODE)
     if query_state is None:
         logger.error("Query timed out")
-        return ORJSONResponse(
-            content={"status": "TIMEOUT", "description": "Query timeout"},
-            status_code=QUERY_TIMEOUT_CODE,
-        )
+        return _error_response(QUERY_TIMEOUT_CODE, "Query timeout", status="TIMEOUT")
     response, status_code = await arax_final_response(query_state, logger, query)
     if response is None:
-        return ORJSONResponse(
-            content={"status": "ERROR", "description": "Unable to get response"},
-            status_code=QUERY_ERROR_CODE,
-        )
+        return _error_response(QUERY_ERROR_CODE, "Unable to get response")
     return ORJSONResponse(content=response, status_code=status_code)
 
 
@@ -280,7 +302,7 @@ async def _relay_progress(
                 continue
         if now > start + timeout:
             logger.error("Query timed out")
-            yield _error_line("Query timeout", status="TIMEOUT")
+            yield _error_line(query, "Query timeout", status="TIMEOUT")
             return
         if now - last_sent > STREAM_HEARTBEAT_SEC:
             last_sent = now
@@ -293,11 +315,11 @@ async def _relay_progress(
         query_id, logger, max(timeout - (time.time() - start), 1)
     )
     if query_state is None:
-        yield _error_line("Query timeout", status="TIMEOUT")
+        yield _error_line(query, "Query timeout", status="TIMEOUT")
         return
     response, _ = await arax_final_response(query_state, logger, query)
     if response is None:
-        yield _error_line("Unable to get response")
+        yield _error_line(query, "Unable to get response")
         return
     yield json.dumps(response, sort_keys=True, allow_nan=False) + "\n"
 
@@ -313,10 +335,7 @@ async def arax_stream_query(query: dict) -> Response:
     try:
         query_id, response_id, logger = await run_query(ARATargetEnum.ARAX, query)
     except QueryIntakeError as e:
-        return ORJSONResponse(
-            content={"status": "ERROR", "description": str(e)},
-            status_code=QUERY_UNAVAILABLE_CODE,
-        )
+        return _error_response(QUERY_UNAVAILABLE_CODE, str(e))
     # ARAX streams with HTTP 200 whatever happens; the outcome is in the body
     return StreamingResponse(
         stream_query_progress(
@@ -335,25 +354,13 @@ async def sync_query(request: Request) -> Response:
     try:
         query = await parse_arax_query_body(request)
     except QueryBodyError as e:
-        return ORJSONResponse(
-            content={"status": "ERROR", "description": str(e)},
-            status_code=QUERY_BODY_ERROR_CODE,
-        )
+        return _error_response(QUERY_BODY_ERROR_CODE, str(e))
     except TRAPIRequestError as e:
-        return ORJSONResponse(
-            content={"status": "ERROR", "description": str(e)},
-            status_code=QUERY_INVALID_CODE,
-        )
+        return _error_response(QUERY_INVALID_CODE, str(e))
     except QueryBodyTooLarge as e:
-        return ORJSONResponse(
-            content={"status": "ERROR", "description": str(e)},
-            status_code=QUERY_TOO_LARGE_CODE,
-        )
+        return _error_response(QUERY_TOO_LARGE_CODE, str(e))
     except BodyReadTimeout as e:
-        return ORJSONResponse(
-            content={"status": "ERROR", "description": str(e)},
-            status_code=BODY_READ_TIMEOUT_CODE,
-        )
+        return _error_response(BODY_READ_TIMEOUT_CODE, str(e))
     if query.get("stream_progress", False):
         return await arax_stream_query(query)
     return await arax_sync_query(query, request)
